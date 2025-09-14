@@ -1,0 +1,509 @@
+{
+  "name": "Transcript Summarizer",
+  "nodes": [
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "data",
+              "value": "={{ $json.rawText }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "16e42a24-4c50-49a7-8140-965b41779389",
+      "name": "Load Transcript",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 1,
+      "position": [
+        -256,
+        -112
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "You are a meeting transcript summarizer. \n\nInput: {{$json[\"chunk\"]}} \n\nSummarize into: \n- Executive summary (MUST be exactly 3 sentences) \n- Key pain points (bulleted) \n- Feature requests (bulleted) \nReturn valid JSON with keys: summary, pain_points, feature_requests\n\nOUTPUT JSON SCHEMA\n{\n  \"summary\": \"string (exactly 3 sentences)\",\n  \"pain_points\": [\"string\"],\n  \"feature_requests\": [\"string\"]\n}",
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.7,
+      "position": [
+        464,
+        -112
+      ],
+      "id": "c380a74c-f80a-4351-bc3d-f644a9a10315",
+      "name": "Basic LLM Chain"
+    },
+    {
+      "parameters": {
+        "jsCode": "const output = [];\n\nfor (const item of $input.all()) {\n  // ✅ Prefer the decoded file text\n  let text = item.json.rawText ?? item.json.data ?? \"\";\n\n  // Normalize newlines\n  text = text.replace(/\\r\\n/g, \"\\n\");\n\n  // Replace [inaudible]\n  text = text.replace(/\\[inaudible\\]/gi, \"unclear audio\");\n\n  // Redact emails (don’t grab trailing punctuation)\n  text = text.replace(/\\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}\\b/gi, \"[REDACTED_EMAIL]\");\n\n  // Redact phone numbers (conservative: sequences with ≥7 digits; avoids timestamps with colons)\n  text = text.replace(/(?:\\+?\\d[\\s().-]?){6,}\\d/g, \"[REDACTED_PHONE]\");\n\n  output.push({ json: { cleanedText: text } });\n}\n\nreturn output;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -16,
+        -112
+      ],
+      "id": "abe80570-453e-4618-808e-49bc3c95a600",
+      "name": "Preprocessing"
+    },
+    {
+      "parameters": {
+        "jsCode": "const text = $input.all()[0]?.json?.cleanedText ?? \"\";\nconst maxCharsPerChunk = 4000;\n\nconst lines = text.replace(/\\r\\n/g, \"\\n\").split(\"\\n\").map(l => l.trim()).filter(Boolean);\n\nconst chunks = [];\nlet current = \"\";\n\nfunction flush() {\n  if (current) {\n    chunks.push(current);\n    current = \"\";\n  }\n}\n\nfor (const line of lines) {\n  // If a single line exceeds the cap, split it into slices first\n  if (line.length > maxCharsPerChunk) {\n    flush(); // close out whatever we had\n    for (let i = 0; i < line.length; i += maxCharsPerChunk) {\n      chunks.push(line.slice(i, i + maxCharsPerChunk));\n    }\n    continue;\n  }\n\n  // Calculate added length (+1 for newline only if current has content)\n  const needed = (current ? 1 : 0) + line.length;\n  if (current.length + needed > maxCharsPerChunk) {\n    flush();\n  }\n\n  current += (current ? \"\\n\" : \"\") + line;\n}\n\nflush();\n\n// Return one item per chunk (and include index for easier debugging)\nreturn chunks.map((c, i) => ({ json: { chunk: c, index: i + 1, total: chunks.length } }));\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        -112
+      ],
+      "id": "8a5315cd-db21-4489-9dfa-5088f82c4d04",
+      "name": "Chunk Transcript"
+    },
+    {
+      "parameters": {
+        "jsCode": "const summaries = [];\n\nfor (const item of $input.all()) {\n  let parsed;\n  try {\n    // Handle both stringified JSON and already-parsed objects\n    parsed = typeof item.json.text === \"string\" ? JSON.parse(item.json.text) : item.json;\n    \n    // Ensure keys exist\n    if (!parsed.summary) parsed.summary = \"\";\n    if (!parsed.pain_points) parsed.pain_points = [];\n    if (!parsed.feature_requests) parsed.feature_requests = [];\n  } catch (error) {\n    // Fallback in case of parsing error\n    parsed = {\n      summary: \"Parsing error\",\n      pain_points: [],\n      feature_requests: []\n    };\n  }\n\n  summaries.push(parsed);\n}\n\n// Merge all summaries\nconst merged = {\n  summary: summaries.map(s => s.summary).join(' '),\n  pain_points: [...new Set(summaries.flatMap(s => s.pain_points))],\n  feature_requests: [...new Set(summaries.flatMap(s => s.feature_requests))]\n};\n\nreturn [{ json: merged }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        848,
+        -112
+      ],
+      "id": "5376032e-58d6-49ba-99eb-43d95d839412",
+      "name": "Merge Summaries"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get dynamic CallID from input JSON property\nconst callId = $input.all()[0].json.callName || `call_${Date.now()}`;\n\n// Get LLM output (stringified JSON)\nconst merged = $input.all()[0].json;\n\n// Parse JSON if needed\nlet parsed;\ntry {\n    parsed = typeof merged.text === \"string\" ? JSON.parse(merged.text) : merged;\n} catch (e) {\n    parsed = merged;\n}\n\n// Split summary into sentences and add a newline after each\nconst summaryWithNewlines = parsed.summary\n  ? parsed.summary.match(/[^\\.!\\?]+[\\.!\\?]+/g)?.map(s => s.trim()).join(\"\\n\") \n  : \"\";\n\n// Format Pain Points and Feature Requests with bullets\nconst painPointsFormatted = (parsed.pain_points || []).map(p => `• ${p}`).join(\"\\n\");\nconst featureRequestsFormatted = (parsed.feature_requests || []).map(f => `• ${f}`).join(\"\\n\");\n\nreturn [{\n  json: {\n    CallID: callId,\n    Summary: summaryWithNewlines,\n    PainPoints: painPointsFormatted,\n    FeatureRequests: featureRequestsFormatted\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1056,
+        -112
+      ],
+      "id": "83265427-5c1b-4dcb-8b8f-941b84dca2b3",
+      "name": "Format for CSV / Sheet"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "https://docs.google.com/spreadsheets/d/1sY80ARJxqowst5PFf_OsDOwjY-x1kchcs4wCgE7RRtY/edit?gid=1446521020#gid=1446521020",
+          "mode": "url"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1446521020,
+          "mode": "list",
+          "cachedResultName": "Call Summaries",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1sY80ARJxqowst5PFf_OsDOwjY-x1kchcs4wCgE7RRtY/edit#gid=1446521020"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Summary": "={{ $json.Summary }}",
+            "PainPoints": "={{ $json.PainPoints }}",
+            "FeatureRequests": "={{ $json.FeatureRequests }}",
+            "CallID": "={{ $json.CallID }}"
+          },
+          "matchingColumns": [
+            "CallID"
+          ],
+          "schema": [
+            {
+              "id": "CallID",
+              "displayName": "CallID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Summary",
+              "displayName": "Summary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "PainPoints",
+              "displayName": "PainPoints",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "FeatureRequests",
+              "displayName": "FeatureRequests",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1328,
+        -112
+      ],
+      "id": "2341167c-9430-4395-96ab-e3c1d104e702",
+      "name": "Append or update row in sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "IuvepXQcASOX0sKq",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-3.5-turbo",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenRouter",
+      "typeVersion": 1,
+      "position": [
+        464,
+        112
+      ],
+      "id": "7435990a-320f-4154-ab80-f3ba43d25a37",
+      "name": "OpenRouter Chat Model",
+      "credentials": {
+        "openRouterApi": {
+          "id": "wftS4jS4zmuo8620",
+          "name": "OpenRouter account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "folderToWatch": {
+          "__rl": true,
+          "value": "1QdUWvtdkRvVl4fABbIxzacvngbRUzasa",
+          "mode": "list",
+          "cachedResultName": "Transcript",
+          "cachedResultUrl": "https://drive.google.com/drive/folders/1QdUWvtdkRvVl4fABbIxzacvngbRUzasa"
+        },
+        "event": "fileCreated",
+        "options": {}
+      },
+      "id": "2be7f4dc-0aa0-4115-8829-13c8cb7836db",
+      "name": "Looking for uploading file",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "position": [
+        -976,
+        -112
+      ],
+      "typeVersion": 1,
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "eqPwyhYcAaF9KX5b",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.id }}"
+        },
+        "options": {}
+      },
+      "id": "3470d5ef-5547-42b9-847a-0caf3f7b7241",
+      "name": "Download file",
+      "type": "n8n-nodes-base.googleDrive",
+      "position": [
+        -688,
+        -112
+      ],
+      "typeVersion": 3,
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "eqPwyhYcAaF9KX5b",
+          "name": "Google Drive account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## Transcript Summarizer Workflow Documentation\nThis workflow automates the process of summarizing meeting transcripts and storing the results in a Google Sheet. It is designed for clarity, maintainability, and extensibility. Below is a step-by-step guide to its logic, with sticky note best practices included.\n\n## Workflow Overview\nPurpose:\nAutomatically process uploaded meeting transcripts, summarize them using an LLM, and append or update the results in a Google Sheet.\n\nWorkflow Steps\n1. File Upload Trigger\nNode: Looking for uploading file (Google Drive Trigger)\nFunction: Watches a specific Google Drive folder for new transcript files.\n2. Download the File\nNode: Download file (Google Drive)\nFunction: Downloads the newly uploaded file for processing.\n3. Decode File Content\nNode: Decode Drive Binary to rawText\nFunction: Decodes the file content, handling various encodings and extracting raw text.\n4. Load Transcript\nNode: Load Transcript (Set)\nFunction: Sets the decoded text as a workflow variable for downstream processing.\n5. Preprocessing\nNode: Preprocessing (Code)\nFunction: Cleans the transcript by normalizing newlines, redacting emails/phone numbers, and replacing [inaudible] with unclear audio.\n6. Chunk Transcript\nNode: Chunk Transcript (Code)\nFunction: Splits the cleaned transcript into manageable chunks (max 4000 characters each) for LLM processing.\n7. Summarize Chunks\nNode: Basic LLM Chain (LangChain)\nFunction: Sends each chunk to an LLM with a prompt to generate:\nExecutive summary (3 sentences)\nKey pain points (bulleted)\nFeature requests (bulleted)\nReturns valid JSON for each chunk.\n8. Merge Summaries\nNode: Merge Summaries (Code)\nFunction: Merges all chunk summaries into a single summary, deduplicating pain points and feature requests.\n9. Format for Sheet\nNode: Format for CSV / Sheet (Code)\nFunction: Formats the merged summary for Google Sheets, including a unique CallID.\n10. Append or Update in Google Sheet\nNode: Append or update row in sheet (Google Sheets)\nFunction: Appends or updates the summary in the specified Google Sheet, matching on CallID.",
+        "height": 1008,
+        "width": 800,
+        "color": 4
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -2016,
+        -320
+      ],
+      "typeVersion": 1,
+      "id": "3dd99d6f-8af2-4481-99c8-377d3f10ab6b",
+      "name": "Sticky Note1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Input: Google Drive → Download (binary property \"data\")\n// Output: json.rawText = decoded text\n\nconst out = [];\nconst items = $input.all();\n\nfunction decodeSmart(buf) {\n  // BOMs\n  if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {\n    return buf.slice(3).toString('utf8');\n  }\n  if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {\n    return buf.slice(2).toString('utf16le');\n  }\n  if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {\n    const swapped = Buffer.allocUnsafe(buf.length - 2);\n    for (let i = 2; i < buf.length; i += 2) { swapped[i - 2] = buf[i + 1]; swapped[i - 1] = buf[i]; }\n    return swapped.toString('utf16le');\n  }\n  // Try UTF-8 then fallback to UTF-16LE if many replacements\n  let t = buf.toString('utf8');\n  const bad = (t.match(/\\uFFFD/g) || []).length / Math.max(1, t.length);\n  if (bad > 0.01) t = buf.toString('utf16le');\n  return t;\n}\n\nfor (let i = 0; i < items.length; i++) {\n  // ✅ Key line: get real bytes from n8n’s binary store\n  const buf = await this.helpers.getBinaryDataBuffer(i, 'data');\n\n  // quick sanity\n  const headHex = Array.from(buf.slice(0, 16)).map(b => b.toString(16).padStart(2, '0')).join(' ');\n  const byteLength = buf.length;\n\n  const text = decodeSmart(buf);\n\n  out.push({\n    json: {\n      rawText: text,\n      fileName: items[i].binary?.data?.fileName ?? null,\n      mimeType: items[i].binary?.data?.mimeType ?? null,\n      _debug: { byteLength, headHex }\n    }\n  });\n}\n\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -464,
+        -112
+      ],
+      "id": "15c70b82-989b-4a3c-a5fa-9fcc77fd4624",
+      "name": "Decode Drive Binary to rawText",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "content": "### Ingest from Drive (Trigger + Download)\n\n**📥 Purpose**\nWatch the **Transcript** folder and download new files.\n\n**How it works**\n* Trigger: `fileCreated` in the target folder\n* Download node saves the file to **binary** property `data`\n",
+        "height": 384,
+        "width": 576,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -1136,
+        -320
+      ],
+      "typeVersion": 1,
+      "id": "7d0b29bb-8ee4-4121-a0f2-b218db82f7fe",
+      "name": "Sticky Note"
+    },
+    {
+      "parameters": {
+        "content": "### Decode & Load (Decode Binary → `rawText` + Load Transcript)\n\n**🧩 Purpose**\nTurn Drive **binary** into clean **text** for the workflow.\n",
+        "height": 384,
+        "width": 416,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -512,
+        -320
+      ],
+      "typeVersion": 1,
+      "id": "7c555f41-a0dd-4501-b743-95319341a5c9",
+      "name": "Sticky Note2"
+    },
+    {
+      "parameters": {
+        "content": "### Clean & Chunk (Preprocessing + Chunk Transcript)\n\n**🧼 Purpose**\nNormalize + redact, then split into model-friendly chunks.\n\n**Clean**\n\n* Newlines\n* `[inaudible] → unclear audio`\n* Redact **emails**  & **phones** \n\n**Chunk**\n\n* Target **≤ 4000 chars** each\n* Avoids empty first chunk; splits **very long single lines**\n* Output: `{ chunk, index, total }`",
+        "height": 576,
+        "width": 448,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -64,
+        -512
+      ],
+      "typeVersion": 1,
+      "id": "448bc852-8ee0-4f3e-bff6-bc18242a7ee8",
+      "name": "Sticky Note3"
+    },
+    {
+      "parameters": {
+        "content": "### Summarize per Chunk (Model + LLM Chain)\n\n**🤖 Purpose**\nSummarize every chunk with a strict JSON contract.\n\n**Model**\n\n* OpenRouter → `gpt-3.5-turbo` (swap as needed)\n\n**Prompt contract**\nMust return **valid JSON** with keys:\n`summary`, `pain_points` (array), `feature_requests` (array)\n\n*One request per chunk; results get merged next.*",
+        "height": 768,
+        "width": 368,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        416,
+        -512
+      ],
+      "typeVersion": 1,
+      "id": "c6abb22a-b2ab-40ca-88ed-ede0ffe6f55c",
+      "name": "Sticky Note4"
+    },
+    {
+      "parameters": {
+        "content": "### Merge & Format (Merge Summaries + Format for Sheet)\n\n**🧵 Purpose**\nCombine chunk-level results and prepare for Sheets.\n\n**Merge**\n\n* Parse each chunk (stringified JSON or object)\n* `summary`: concatenate\n* `pain_points` / `feature_requests`: **de-dupe** (Set)\n\n**Format**\n\n* `CallID`: use provided `callName` or `call_<timestamp>`\n* Summary → **one sentence per line**\n* Lists → `•` bullets\n\n**Output fields**\n`CallID`, `Summary`, `PainPoints`, `FeatureRequests`",
+        "height": 656,
+        "width": 432,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        816,
+        -560
+      ],
+      "typeVersion": 1,
+      "id": "f23018c5-a477-4515-a5e5-7b80396f170a",
+      "name": "Sticky Note5"
+    },
+    {
+      "parameters": {
+        "content": "### Save to Sheet (Append/Update)\n\n**🧾 Purpose**\nWrite/Upsert the final result into Google Sheets.\n\n**Settings**\n\n* Operation: **appendOrUpdate**\n* **Matching column: `CallID`** (idempotent upsert)\n* Columns expected: `CallID`, `Summary`, `PainPoints`, `FeatureRequests`\n",
+        "height": 496,
+        "width": 416,
+        "color": 7
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        1264,
+        -400
+      ],
+      "typeVersion": 1,
+      "id": "8cf0782e-52db-433f-a561-b95eda560754",
+      "name": "Sticky Note6"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Load Transcript": {
+      "main": [
+        [
+          {
+            "node": "Preprocessing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Basic LLM Chain": {
+      "main": [
+        [
+          {
+            "node": "Merge Summaries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preprocessing": {
+      "main": [
+        [
+          {
+            "node": "Chunk Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chunk Transcript": {
+      "main": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Summaries": {
+      "main": [
+        [
+          {
+            "node": "Format for CSV / Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format for CSV / Sheet": {
+      "main": [
+        [
+          {
+            "node": "Append or update row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Looking for uploading file": {
+      "main": [
+        [
+          {
+            "node": "Download file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download file": {
+      "main": [
+        [
+          {
+            "node": "Decode Drive Binary to rawText",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decode Drive Binary to rawText": {
+      "main": [
+        [
+          {
+            "node": "Load Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "f7d6474b-4c64-4eae-95eb-58bdf24f1ef4",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "ebb51a4da40109de77c2a5750a4f7dce006e9d03974d74675be79f4571fe493e"
+  },
+  "id": "cvfJjQzy2JFJHQWs",
+  "tags": []
+}
